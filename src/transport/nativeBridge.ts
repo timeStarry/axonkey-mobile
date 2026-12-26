@@ -151,6 +151,7 @@ export interface AxonkeyAndroidBridge {
   isOnRearDisplay?(): boolean
   moveToRearDisplay?(): boolean
   moveToMainDisplay?(): boolean
+  isFlipToRearEnabled?(): boolean
   setFlipToRearEnabled?(enabled: boolean): void
 }
 
@@ -170,6 +171,7 @@ declare global {
   interface Window {
     AxonkeyNative?: AxonkeyAndroidBridge
     __axonkeyRearPhysicalMetrics?: RearPhysicalMetrics | null
+    __axonkeyNativeImeHeightCss?: number
     __axonkeyNativeOnOpen?: () => void
     __axonkeyNativeOnMessage?: (text: string) => void
     __axonkeyNativeOnClose?: (code: number, reason: string) => void
@@ -186,6 +188,7 @@ declare global {
     __axonkeyNativeOnDisplayModeChanged?: (isRear: boolean, displayId: number) => void
     __axonkeyNativeOnRootAccessChanged?: (hasRoot: boolean) => void
     __axonkeyNativeOnRearFlipTriggered?: (eventId: number) => void
+    __axonkeyNativeOnFlipToRearEnabledChanged?: (enabled: boolean) => void
     __axonkeyNativeOnVolumeKey?: (
       key: 'up' | 'down',
       phase: 'down' | 'up' | 'repeat',
@@ -958,6 +961,10 @@ export function parseDiscoveredLanHosts(raw: string): DiscoveredLanHost[] {
             hostName: typeof item.hostName === 'string' && item.hostName ? item.hostName : 'Axonkey PC',
             port: typeof item.port === 'number' ? item.port : 0,
             addrs,
+            ...(typeof item.screenLocked === 'boolean' ? { screenLocked: item.screenLocked } : {}),
+            ...(typeof item.idleSecs === 'number' && Number.isFinite(item.idleSecs) && item.idleSecs >= 0
+              ? { idleSecs: Math.floor(item.idleSecs) }
+              : {}),
           })
         }
       }
@@ -1164,6 +1171,20 @@ export function requestMoveToMainDisplay(): boolean {
     }
   }
   return false
+}
+
+export function queryNativeFlipToRearEnabled(): boolean | null {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.AxonkeyNative?.isFlipToRearEnabled === 'function'
+  ) {
+    try {
+      return Boolean(window.AxonkeyNative.isFlipToRearEnabled())
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 export function setNativeFlipToRearEnabled(enabled: boolean): void {

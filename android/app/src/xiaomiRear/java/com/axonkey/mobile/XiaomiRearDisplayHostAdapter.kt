@@ -17,7 +17,6 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -111,6 +110,15 @@ internal class XiaomiRearDisplayHostAdapter(
                 }
             }
         },
+        onFlipToRearEnabledChanged = { enabled ->
+            activity.runOnUiThread {
+                if (!activity.isDestroyed) {
+                    callbacks.emitJs(
+                        "window.__axonkeyNativeOnFlipToRearEnabledChanged && window.__axonkeyNativeOnFlipToRearEnabledChanged($enabled);"
+                    )
+                }
+            }
+        },
     )
 
     private val preparingMoveToMainCb: () -> Unit = {
@@ -185,9 +193,13 @@ internal class XiaomiRearDisplayHostAdapter(
     override fun onPageFinished() {
         val isRear = rearDisplayController.isOnRearDisplay()
         val displayId = rearDisplayController.currentDisplayId()
+        val flipEnabled = rearDisplayController.isFlipToRearEnabled()
         dispatchRearDisplayMetricsToWeb(isRear)
         callbacks.emitJs(
             "window.__axonkeyNativeOnDisplayModeChanged && window.__axonkeyNativeOnDisplayModeChanged($isRear, $displayId);"
+        )
+        callbacks.emitJs(
+            "window.__axonkeyNativeOnFlipToRearEnabledChanged && window.__axonkeyNativeOnFlipToRearEnabledChanged($flipEnabled);"
         )
     }
 
@@ -253,6 +265,8 @@ internal class XiaomiRearDisplayHostAdapter(
     override fun moveToMainDisplay(): Boolean =
         rearDisplayController.moveToMainDisplay(automatic = false)
 
+    override fun isFlipToRearEnabled(): Boolean = rearDisplayController.isFlipToRearEnabled()
+
     override fun setFlipToRearEnabled(enabled: Boolean) {
         rearDisplayController.setFlipToRearEnabled(enabled)
     }
@@ -285,7 +299,10 @@ internal class XiaomiRearDisplayHostAdapter(
                 "r.setProperty('--ak-inset-top','0px');" +
                 "r.setProperty('--ak-inset-right','0px');" +
                 "r.setProperty('--ak-inset-bottom','0px');" +
-                "r.setProperty('--ak-inset-left','0px');})();"
+                "r.setProperty('--ak-inset-left','0px');" +
+                "r.setProperty('--ak-ime-bottom','0px');" +
+                "window.__axonkeyNativeImeHeightCss=0;" +
+                "window.dispatchEvent(new Event('axonkey-ime-change'));})();"
         callbacks.updateLatestInsetsJs(script)
         callbacks.emitJs(script)
         return true
@@ -315,6 +332,7 @@ internal class XiaomiRearDisplayHostAdapter(
         }
         if (isRear) {
             mainHandler.removeCallbacks(revealWebViewAfterTransitionRunnable)
+            callbacks.clearRootBottomPadding()
             webView?.alpha = 1f
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -339,10 +357,8 @@ internal class XiaomiRearDisplayHostAdapter(
             if (!activity.isDestroyed) {
                 callbacks.applyOrientationSystemBars(activity.resources.configuration)
                 dispatchRearDisplayMetricsToWeb(isRear)
-                webView?.let { wv ->
-                    ViewCompat.requestApplyInsets(wv)
-                    wv.requestLayout()
-                }
+                callbacks.requestApplyInsets()
+                webView?.requestLayout()
             }
         }
     }

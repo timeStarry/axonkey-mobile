@@ -22,6 +22,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -76,6 +77,9 @@ object RearFlipRuntime {
     @Volatile
     var onRearFlipTriggered: ((eventId: Long) -> Unit)? = null
 
+    @Volatile
+    var onFlipToRearEnabledChanged: ((enabled: Boolean) -> Unit)? = null
+
     private val flipEventSeq = AtomicLong(0L)
     private val pendingFlipLock = Any()
     private var pendingRearFlipEventId: Long = 0L
@@ -95,6 +99,13 @@ object RearFlipRuntime {
             .edit()
             .putBoolean(PREF_FLIP_ENABLED, enabled)
             .apply()
+    }
+
+    fun setFlipEnabledFromSystem(context: Context, enabled: Boolean) {
+        flipMonitoringEnabled = enabled
+        writePersistedFlipEnabled(context, enabled)
+        onFlipToRearEnabledChanged?.invoke(enabled)
+        RearFlipTileService.requestTileSync(context)
     }
 
     fun updateRootAccess(granted: Boolean) {
@@ -155,6 +166,7 @@ class RearFlipService : Service(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var displayManager: DisplayManager? = null
     private var keyguardManager: KeyguardManager? = null
+    private var lanDiscoveryClient: LanDiscoveryClient? = null
     private var gravitySensor: Sensor? = null
     private var usesRawAccel = false
     private var sensorRegistered = false
@@ -167,6 +179,15 @@ class RearFlipService : Service(), SensorEventListener {
     private var candidatePosture = FlipPosture.NEUTRAL
     private var candidateSinceMs = 0L
     private var lastStablePosture = FlipPosture.NEUTRAL
+
+    @Volatile
+    private var livePosture = FlipPosture.NEUTRAL
+
+    @Volatile
+    private var sawFaceUpDuringMove = false
+
+    @Volatile
+    private var rearSessionActive = false
 
     @Volatile
     private var moveInFlight = false
@@ -183,11 +204,29 @@ class RearFlipService : Service(), SensorEventListener {
     @Volatile
     private var focusTaskTxProbed = false
 
+    @Volatile
+    private var lastFocusTxProbeFailAtMs = 0L
+
     private var screenReceiverRegistered = false
 
     private val pauseSensorIfSleepingRunnable = Runnable {
         if (!shouldMonitorFlip()) {
             unregisterGravityListener()
+        }
+    }
+
+    private val rapidFlipBackReconcileRunnable = Runnable {
+        if (
+            !moveInFlight &&
+            rearSessionActive &&
+            livePosture == FlipPosture.FACE_UP &&
+            !RearFlipRuntime.isVoiceCapturing
+        ) {
+            triggerMoveToMain(
+                automatic = true,
+                forceMoveToMain = false,
+                ensureMainHomeIfUnrestored = true,
+            )
         }
     }
 
@@ -214,6 +253,7 @@ class RearFlipService : Service(), SensorEventListener {
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        lanDiscoveryClient = LanDiscoveryClient(this) {}
         val gSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
         if (gSensor != null) {
             gravitySensor = gSensor
@@ -225,6 +265,7 @@ class RearFlipService : Service(), SensorEventListener {
 
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
+        RearFlipTileService.requestTileSync(this)
         displayManager?.registerDisplayListener(displayListener, mainHandler)
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -254,6 +295,11 @@ class RearFlipService : Service(), SensorEventListener {
                 val automatic = intent.getBooleanExtra(EXTRA_AUTOMATIC, false)
                 triggerMoveToMain(automatic = automatic, forceMoveToMain = !automatic)
             }
+            ACTION_DISABLE_FLIP -> {
+                RearFlipRuntime.setFlipEnabledFromSystem(this, false)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             else -> {
                 if (!RearFlipRuntime.flipMonitoringEnabled || !hasRearDisplay()) {
                     stopSelf()
@@ -273,14 +319,20 @@ class RearFlipService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         setMoveInFlight(false)
+        rearSessionActive = false
+        sawFaceUpDuringMove = false
         mainHandler.removeCallbacks(pauseSensorIfSleepingRunnable)
+        mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
         displayManager?.unregisterDisplayListener(displayListener)
         if (screenReceiverRegistered) {
             screenReceiverRegistered = false
             runCatching { unregisterReceiver(screenReceiver) }
         }
         unregisterGravityListener()
+        lanDiscoveryClient?.shutdown()
+        lanDiscoveryClient = null
         shellExecutor.shutdownNow()
+        RearFlipTileService.requestTileSync(this)
         super.onDestroy()
     }
 
@@ -326,6 +378,7 @@ class RearFlipService : Service(), SensorEventListener {
                 dismissRearToSubScreenLauncher()
                 mainHandler.post {
                     setMoveInFlight(false)
+                    rearSessionActive = false
                     enteredRearFromBackground = false
                     stopIfMonitoringDisabled()
                 }
@@ -373,13 +426,13 @@ class RearFlipService : Service(), SensorEventListener {
         candidatePosture = FlipPosture.NEUTRAL
         candidateSinceMs = 0L
         lastStablePosture = FlipPosture.NEUTRAL
+        livePosture = FlipPosture.NEUTRAL
         runCatching { sensorManager?.unregisterListener(this) }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (moveInFlight) return
         val values = event.values
         if (values.size < 3) return
 
@@ -408,6 +461,13 @@ class RearFlipService : Service(), SensorEventListener {
         }
 
         val posture = classifyPosture(gx, gy, gz)
+        livePosture = posture
+        if (moveInFlight) {
+            if (posture == FlipPosture.FACE_UP) {
+                sawFaceUpDuringMove = true
+            }
+            return
+        }
         if (
             RearFlipRuntime.suppressedPostureCode != 0 &&
             posture != FlipPosture.NEUTRAL &&
@@ -425,8 +485,12 @@ class RearFlipService : Service(), SensorEventListener {
             return
         }
 
+        val onMainResumed = !RearFlipRuntime.isMainActivityOnRear && RearFlipRuntime.isMainActivityResumed
+        if (onMainResumed && rearSessionActive && !RearFlipRuntime.isTransferring()) {
+            rearSessionActive = false
+        }
         val onRearActive = RearFlipRuntime.isMainActivityOnRear && RearFlipRuntime.isMainActivityResumed
-        if (posture == FlipPosture.FACE_UP && !onRearActive) {
+        if (posture == FlipPosture.FACE_UP && !onRearActive && !rearSessionActive) {
             // Immediately arm the next face-down transition once face-up is observed on main screen.
             lastStablePosture = FlipPosture.FACE_UP
         }
@@ -454,9 +518,13 @@ class RearFlipService : Service(), SensorEventListener {
         } else if (posture == FlipPosture.FACE_UP) {
             if (holdMs < FLIP_TO_MAIN_HOLD_MS) return
             lastStablePosture = FlipPosture.FACE_UP
-            if (onRearActive) {
+            if (onRearActive || rearSessionActive) {
                 if (RearFlipRuntime.isVoiceCapturing) return
-                triggerMoveToMain(automatic = true, forceMoveToMain = false)
+                triggerMoveToMain(
+                    automatic = true,
+                    forceMoveToMain = false,
+                    ensureMainHomeIfUnrestored = !onRearActive,
+                )
             }
         }
     }
@@ -483,6 +551,9 @@ class RearFlipService : Service(), SensorEventListener {
         }
     }
 
+    private fun isAutoFlipCancelledByFaceUp(): Boolean =
+        sawFaceUpDuringMove || livePosture == FlipPosture.FACE_UP
+
     private fun triggerMoveToRear(automatic: Boolean) {
         if (moveInFlight) return
         if (automatic && isMainScreenLockedOrOff()) {
@@ -496,6 +567,8 @@ class RearFlipService : Service(), SensorEventListener {
             return
         }
 
+        mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
+        sawFaceUpDuringMove = false
         setMoveInFlight(true)
         val now = SystemClock.elapsedRealtime()
         RearFlipRuntime.markTransferring(TRANSFER_GRACE_MS)
@@ -510,12 +583,51 @@ class RearFlipService : Service(), SensorEventListener {
 
         runCatching {
             shellExecutor.execute {
-                val result = bringPackageToRearDisplay(pkg, rearId, wasInForegroundOnMain)
+                if (automatic && shouldSuppressAutoFlipForDesktopInactivity()) {
+                    mainHandler.post {
+                        setMoveInFlight(false)
+                        RearFlipRuntime.transferringUntilMs = 0L
+                        stopIfMonitoringDisabled()
+                    }
+                    return@execute
+                }
+                if (automatic && isAutoFlipCancelledByFaceUp()) {
+                    mainHandler.post {
+                        setMoveInFlight(false)
+                        RearFlipRuntime.transferringUntilMs = 0L
+                        RearFlipRuntime.cooldownUntilMs = 0L
+                        lastStablePosture = FlipPosture.FACE_UP
+                        stopIfMonitoringDisabled()
+                    }
+                    return@execute
+                }
+                val result = bringPackageToRearDisplay(pkg, rearId, wasInForegroundOnMain, automatic)
                 mainHandler.post {
                     setMoveInFlight(false)
+                    if (result.cancelled) {
+                        RearFlipRuntime.transferringUntilMs = 0L
+                        RearFlipRuntime.cooldownUntilMs = 0L
+                        lastStablePosture = FlipPosture.FACE_UP
+                        stopIfMonitoringDisabled()
+                        return@post
+                    }
                     if (result.ok) {
+                        rearSessionActive = true
                         enteredRearFromBackground = !wasInForegroundOnMain
                         RearFlipRuntime.markTransferring(600L)
+                        if (automatic && isAutoFlipCancelledByFaceUp()) {
+                            // User flipped back face-up while the root display command was in flight;
+                            // let the current transition settle briefly, then cleanly dismiss/restore.
+                            lastStablePosture = FlipPosture.FACE_UP
+                            notifyResult(true, true, null)
+                            mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
+                            mainHandler.postDelayed(
+                                rapidFlipBackReconcileRunnable,
+                                RAPID_FLIP_BACK_RECONCILE_DELAY_MS,
+                            )
+                            stopIfMonitoringDisabled()
+                            return@post
+                        }
                         if (automatic) {
                             val flipEventId = RearFlipRuntime.recordRearFlipTrigger()
                             RearFlipRuntime.onRearFlipTriggered?.invoke(flipEventId)
@@ -546,8 +658,13 @@ class RearFlipService : Service(), SensorEventListener {
         }
     }
 
-    private fun triggerMoveToMain(automatic: Boolean, forceMoveToMain: Boolean) {
+    private fun triggerMoveToMain(
+        automatic: Boolean,
+        forceMoveToMain: Boolean,
+        ensureMainHomeIfUnrestored: Boolean = false,
+    ) {
         if (moveInFlight) return
+        mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
         setMoveInFlight(true)
         val now = SystemClock.elapsedRealtime()
         RearFlipRuntime.markTransferring(TRANSFER_GRACE_MS)
@@ -565,13 +682,14 @@ class RearFlipService : Service(), SensorEventListener {
         runCatching {
             shellExecutor.execute {
                 val result = if (dismissRearOnly) {
-                    dismissRearToSubScreenLauncher()
+                    dismissRearToSubScreenLauncher(ensureMainHomeIfUnrestored = ensureMainHomeIfUnrestored)
                 } else {
                     movePackageToMainDisplay(pkg)
                 }
                 mainHandler.post {
                     setMoveInFlight(false)
                     if (result.ok) {
+                        rearSessionActive = false
                         enteredRearFromBackground = false
                         RearFlipRuntime.markTransferring(500L)
                         notifyResult(true, false, null)
@@ -606,6 +724,7 @@ class RearFlipService : Service(), SensorEventListener {
         val output: String = "",
         val error: String? = null,
         val rootUnavailable: Boolean = false,
+        val cancelled: Boolean = false,
     )
 
     private data class TaskEntry(val taskId: Int, val displayId: Int, val visible: Boolean)
@@ -663,8 +782,12 @@ class RearFlipService : Service(), SensorEventListener {
         pkg: String,
         rearId: Int,
         wasInForegroundOnMain: Boolean,
+        automatic: Boolean,
     ): ShellResult {
         var snapshot = inspectStacks(pkg)
+        if (automatic && isAutoFlipCancelledByFaceUp()) {
+            return ShellResult(false, cancelled = true)
+        }
         val originalTopMain = snapshot.topMainComponent
         var task = snapshot.ownTask
         if (task == null) {
@@ -678,8 +801,14 @@ class RearFlipService : Service(), SensorEventListener {
             )
             if (!startRes.ok) return startRes
             SystemClock.sleep(260L)
+            if (automatic && isAutoFlipCancelledByFaceUp()) {
+                return ShellResult(false, cancelled = true)
+            }
             snapshot = inspectStacks(pkg)
             task = snapshot.ownTask
+        }
+        if (automatic && isAutoFlipCancelledByFaceUp()) {
+            return ShellResult(false, cancelled = true)
         }
         val taskId = task?.taskId ?: RearFlipRuntime.mainActivityTaskId
         if (taskId < 0) {
@@ -713,15 +842,25 @@ class RearFlipService : Service(), SensorEventListener {
             // display 0 (which would briefly flash a small 904x572 rear window on the main screen).
             val focusTxCode = resolveSetFocusedRootTaskCode()
             if (focusTxCode != null) {
+                if (automatic && isAutoFlipCancelledByFaceUp()) {
+                    suspendedMainComponent = null
+                    return ShellResult(false, cancelled = true)
+                }
                 val focusRes = runRootShell(
                     "${wakePrefix}service call activity_task $focusTxCode i32 $taskId"
                 )
                 if (isServiceCallSuccess(focusRes)) {
                     return ShellResult(true)
                 }
-                clearCachedFocusTaskTxCode()
+                if (automatic && isAutoFlipCancelledByFaceUp()) {
+                    suspendedMainComponent = null
+                    return ShellResult(false, cancelled = true)
+                }
+                if (!focusRes.rootUnavailable) {
+                    clearCachedFocusTaskTxCode()
+                }
                 val fallbackRes = runRootShell(
-                    "cmd activity display move-stack $taskId 0 && cmd activity display move-stack $taskId $rearId"
+                    "cmd activity display move-stack $taskId 0 && sleep 0.08 && cmd activity display move-stack $taskId $rearId"
                 )
                 if (!fallbackRes.ok) {
                     suspendedMainComponent = null
@@ -730,8 +869,12 @@ class RearFlipService : Service(), SensorEventListener {
                 return ShellResult(true)
             }
 
+            if (automatic && isAutoFlipCancelledByFaceUp()) {
+                suspendedMainComponent = null
+                return ShellResult(false, cancelled = true)
+            }
             val fallbackRes = runRootShell(
-                "${wakePrefix}cmd activity display move-stack $taskId 0 && cmd activity display move-stack $taskId $rearId"
+                "${wakePrefix}cmd activity display move-stack $taskId 0 && sleep 0.08 && cmd activity display move-stack $taskId $rearId"
             )
             if (!fallbackRes.ok) {
                 suspendedMainComponent = null
@@ -749,7 +892,13 @@ class RearFlipService : Service(), SensorEventListener {
     }
 
     private fun resolveSetFocusedRootTaskCode(): Int? {
-        if (focusTaskTxProbed) return cachedFocusTaskTxCode
+        val now = SystemClock.elapsedRealtime()
+        if (focusTaskTxProbed) {
+            cachedFocusTaskTxCode?.let { return it }
+            if (now - lastFocusTxProbeFailAtMs < FOCUS_TX_REPROBE_BACKOFF_MS) {
+                return null
+            }
+        }
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cachedFp = prefs.getString(PREF_TX_FINGERPRINT, null)
         val cachedCode = prefs.getInt(PREF_TX_SET_FOCUSED_ROOT_TASK, -1)
@@ -762,6 +911,7 @@ class RearFlipService : Service(), SensorEventListener {
         val apkPath = applicationInfo.sourceDir.orEmpty()
         if (apkPath.isEmpty()) {
             focusTaskTxProbed = true
+            lastFocusTxProbeFailAtMs = now
             return null
         }
 
@@ -782,17 +932,21 @@ class RearFlipService : Service(), SensorEventListener {
         focusTaskTxProbed = true
         cachedFocusTaskTxCode = parsed
         if (parsed != null) {
+            lastFocusTxProbeFailAtMs = 0L
             prefs.edit()
                 .putString(PREF_TX_FINGERPRINT, Build.FINGERPRINT)
                 .putInt(PREF_TX_SET_FOCUSED_ROOT_TASK, parsed)
                 .apply()
+        } else {
+            lastFocusTxProbeFailAtMs = now
         }
         return parsed
     }
 
     private fun clearCachedFocusTaskTxCode() {
         cachedFocusTaskTxCode = null
-        focusTaskTxProbed = true
+        focusTaskTxProbed = false
+        lastFocusTxProbeFailAtMs = SystemClock.elapsedRealtime()
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(PREF_TX_SET_FOCUSED_ROOT_TASK)
@@ -808,7 +962,7 @@ class RearFlipService : Service(), SensorEventListener {
         return out.contains("00000000")
     }
 
-    private fun dismissRearToSubScreenLauncher(): ShellResult {
+    private fun dismissRearToSubScreenLauncher(ensureMainHomeIfUnrestored: Boolean = false): ShellResult {
         val rawRestore = if (isKeyguardLocked()) null else suspendedMainComponent
         suspendedMainComponent = null
         val restoreComponent = rawRestore?.takeIf { SAFE_COMPONENT_REGEX.matches(it) }
@@ -820,6 +974,9 @@ class RearFlipService : Service(), SensorEventListener {
             "$dismissRear; " +
                 "((am start --display 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n $quotedRestore >/dev/null 2>&1 || " +
                 "am start --display 0 -f 0x10020000 -n $quotedRestore >/dev/null 2>&1) || true)"
+        } else if (ensureMainHomeIfUnrestored && !isKeyguardLocked()) {
+            "$dismissRear; " +
+                "(am start --display 0 -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true)"
         } else {
             dismissRear
         }
@@ -900,6 +1057,47 @@ class RearFlipService : Service(), SensorEventListener {
         nm.createNotificationChannel(channel)
     }
 
+    private fun loadSavedHostIds(): Set<String> {
+        val raw = getSharedPreferences("axonkey_mobile_creds", Context.MODE_PRIVATE)
+            .getString("hosts", "[]")
+            ?: return emptySet()
+        return try {
+            val arr = JSONArray(raw)
+            val ids = HashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("hostId", "")?.trim().orEmpty()
+                if (id.isNotEmpty()) ids.add(id)
+            }
+            ids
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun isDesktopActiveForAutoFlip(host: DiscoveredLanHostInfo): Boolean {
+        if (host.screenLocked == true) return false
+        val idle = host.idleSecs
+        if (idle != null && idle >= DESKTOP_IDLE_SUPPRESS_SECS) return false
+        return true
+    }
+
+    /**
+     * Suppresses background auto-flip only when paired desktop(s) respond on LAN and every
+     * responding paired host explicitly reports being locked or idle past threshold.
+     * Fails open if discovery gets no reply or the desktop does not report activity fields yet.
+     */
+    private fun shouldSuppressAutoFlipForDesktopInactivity(): Boolean {
+        val discovery = lanDiscoveryClient ?: return false
+        val savedIds = loadSavedHostIds()
+        if (savedIds.isEmpty()) return false
+        val replies = discovery.probeBlocking(DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS) { host ->
+            host.hostId in savedIds && isDesktopActiveForAutoFlip(host)
+        }
+        val pairedReplies = replies.filter { it.hostId in savedIds }
+        if (pairedReplies.isEmpty()) return false
+        return pairedReplies.none { isDesktopActiveForAutoFlip(it) }
+    }
+
     private fun buildNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
@@ -908,6 +1106,16 @@ class RearFlipService : Service(), SensorEventListener {
             this,
             0,
             openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val disableIntent = Intent(this, RearFlipService::class.java).apply {
+            action = ACTION_DISABLE_FLIP
+        }
+        val disablePi = PendingIntent.getService(
+            this,
+            2,
+            disableIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -931,6 +1139,7 @@ class RearFlipService : Service(), SensorEventListener {
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openPi)
+            .addAction(0, "关闭翻转", disablePi)
             .addAction(0, "切到背屏", rearPi)
             .build()
     }
@@ -954,6 +1163,10 @@ class RearFlipService : Service(), SensorEventListener {
         private const val SENSOR_SAMPLING_PERIOD_US = 100_000
         private const val SENSOR_BATCH_LATENCY_US = 200_000
         private const val SLEEP_SENSOR_GRACE_MS = 2500L
+        private const val RAPID_FLIP_BACK_RECONCILE_DELAY_MS = 220L
+        private const val FOCUS_TX_REPROBE_BACKOFF_MS = 60_000L
+        private const val DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS = 200
+        private const val DESKTOP_IDLE_SUPPRESS_SECS = 300L
 
         private val DISPLAY_ID_REGEX = Regex("displayId=(\\d+)")
         private val TASK_ID_REGEX = Regex("taskId=(\\d+):")
@@ -965,6 +1178,7 @@ class RearFlipService : Service(), SensorEventListener {
         const val ACTION_STOP = "com.axonkey.mobile.action.STOP_REAR_FLIP"
         const val ACTION_MOVE_TO_REAR = "com.axonkey.mobile.action.MOVE_TO_REAR"
         const val ACTION_MOVE_TO_MAIN = "com.axonkey.mobile.action.MOVE_TO_MAIN"
+        const val ACTION_DISABLE_FLIP = "com.axonkey.mobile.action.DISABLE_REAR_FLIP"
         const val EXTRA_AUTOMATIC = "automatic"
 
         fun startMonitoring(context: Context) {
