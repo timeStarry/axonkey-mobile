@@ -161,10 +161,11 @@ class VoiceCaptureController(
 
     fun cancelVoiceStream(streamIdDouble: Double, reason: String) {
         val targetId = if (streamIdDouble.isFinite()) streamIdDouble.toLong() else 0L
+        val normalizedReason = reason.ifBlank { "cancelled" }
         cancelActiveInternal(
             targetStreamId = targetId,
-            reason = reason.ifBlank { "cancelled" },
-            sendWireCancel = true
+            reason = normalizedReason,
+            sendWireCancel = normalizedReason != "desktop_capture_stopped"
         )
     }
 

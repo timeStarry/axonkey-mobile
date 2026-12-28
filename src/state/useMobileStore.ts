@@ -530,10 +530,13 @@ export const useMobileStore = create<MobileStoreState>((set, get) => {
             discoverNativeLanHosts(600)
           }
         },
-        onVoiceAborted: () => {
+        onVoiceAborted: (reason) => {
           setVoiceRecordingActive(false)
           if (get().voiceSessionState !== 'idle' || get().voiceLevel !== 0) {
             set({ voiceLevel: 0, voiceSessionState: 'idle' })
+            if (reason === 'desktop_capture_stopped') {
+              triggerHaptic('voiceStop')
+            }
           }
         },
         onError: (message) => {
@@ -731,6 +734,14 @@ export const useMobileStore = create<MobileStoreState>((set, get) => {
           refreshSystemTheme(Boolean(isDark))
         }
 
+        let lastBackgroundLanDiscoverAtMs = 0
+        const triggerBackgroundLanDiscovery = (timeoutMs: number) => {
+          const now = Date.now()
+          if (now - lastBackgroundLanDiscoverAtMs < 500) return
+          lastBackgroundLanDiscoverAtMs = now
+          discoverNativeLanHosts(timeoutMs)
+        }
+
         window.__axonkeyNativeOnDisplayModeChanged = (isRear) => {
           const nextRear = Boolean(isRear)
           set((prev) => ({
@@ -757,7 +768,12 @@ export const useMobileStore = create<MobileStoreState>((set, get) => {
           if (nextRear) {
             const cur = get()
             if (cur.savedHosts.length > 0 && cur.phase !== 'active') {
-              discoverNativeLanHosts(600)
+              // Start reconnecting immediately when pre-staging the rear deck so LAN WSS
+              // handshake overlaps with display wake-up instead of starting after first frame.
+              if (cur.phase === 'disconnected') {
+                client.handleVisibilityVisible()
+              }
+              triggerBackgroundLanDiscovery(600)
             }
           }
         }
@@ -822,7 +838,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => {
             s.connectingHostAddr != null &&
             isTailscaleOrCgnatAddr(s.connectingHostAddr)
           if (s.savedHosts.length > 0 && (s.phase !== 'active' || activeOnTailscale)) {
-            discoverNativeLanHosts(600)
+            triggerBackgroundLanDiscovery(600)
           }
         }
 

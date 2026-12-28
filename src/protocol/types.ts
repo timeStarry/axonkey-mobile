@@ -402,6 +402,11 @@ export type ServerMessage =
       reason: string
     }
   | {
+      type: 'voice.stopped'
+      streamId: number
+      reason: string
+    }
+  | {
       type: 'error'
       code: string
       message: string

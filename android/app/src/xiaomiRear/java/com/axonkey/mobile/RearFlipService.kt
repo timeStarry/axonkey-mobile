@@ -23,8 +23,16 @@ import android.os.SystemClock
 import android.view.Display
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -66,10 +74,16 @@ object RearFlipRuntime {
     var isMoveInFlight: Boolean = false
 
     @Volatile
+    var isMovingToRear: Boolean = false
+
+    @Volatile
     var onDisplayTransitionDone: ((ok: Boolean, toRear: Boolean, error: String?) -> Unit)? = null
 
     @Volatile
     var onPreparingMoveToMain: (() -> Unit)? = null
+
+    @Volatile
+    var onPreparingMoveToRear: ((rearDisplayId: Int) -> Unit)? = null
 
     @Volatile
     var onRootAccessChanged: ((hasRoot: Boolean) -> Unit)? = null
@@ -162,6 +176,17 @@ class RearFlipService : Service(), SensorEventListener {
     private val shellExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "axonkey-rear-flip").apply { isDaemon = true }
     }
+    private val shellReaderExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "axonkey-rear-shell-io").apply { isDaemon = true }
+    }
+    private val probeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "axonkey-rear-probe").apply { isDaemon = true }
+    }
+    private val rootShellLock = Any()
+    private val shellCmdSeq = AtomicLong(0L)
+    private var persistentShellProc: Process? = null
+    private var persistentShellWriter: BufferedWriter? = null
+    private var persistentShellReader: BufferedReader? = null
 
     private var sensorManager: SensorManager? = null
     private var displayManager: DisplayManager? = null
@@ -331,6 +356,9 @@ class RearFlipService : Service(), SensorEventListener {
         unregisterGravityListener()
         lanDiscoveryClient?.shutdown()
         lanDiscoveryClient = null
+        closePersistentRootShell()
+        probeExecutor.shutdownNow()
+        shellReaderExecutor.shutdownNow()
         shellExecutor.shutdownNow()
         RearFlipTileService.requestTileSync(this)
         super.onDestroy()
@@ -540,9 +568,10 @@ class RearFlipService : Service(), SensorEventListener {
         }
     }
 
-    private fun setMoveInFlight(active: Boolean) {
+    private fun setMoveInFlight(active: Boolean, movingToRear: Boolean = false) {
         moveInFlight = active
         RearFlipRuntime.isMoveInFlight = active
+        RearFlipRuntime.isMovingToRear = active && movingToRear
     }
 
     private fun stopIfMonitoringDisabled() {
@@ -569,7 +598,7 @@ class RearFlipService : Service(), SensorEventListener {
 
         mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
         sawFaceUpDuringMove = false
-        setMoveInFlight(true)
+        setMoveInFlight(true, movingToRear = true)
         val now = SystemClock.elapsedRealtime()
         RearFlipRuntime.markTransferring(TRANSFER_GRACE_MS)
         RearFlipRuntime.cooldownUntilMs = now + AUTO_FLIP_COOLDOWN_MS
@@ -581,17 +610,14 @@ class RearFlipService : Service(), SensorEventListener {
         val wasInForegroundOnMain =
             RearFlipRuntime.isMainActivityResumed && !RearFlipRuntime.isMainActivityOnRear
 
+        // Launch desktop lock/idle probe concurrently with root stack inspection so the
+        // UDP round-trip overlaps with `cmd activity stack list` instead of stalling the flip.
+        val desktopSuppressFuture = if (automatic) submitDesktopInactivityProbe() else null
+
         runCatching {
             shellExecutor.execute {
-                if (automatic && shouldSuppressAutoFlipForDesktopInactivity()) {
-                    mainHandler.post {
-                        setMoveInFlight(false)
-                        RearFlipRuntime.transferringUntilMs = 0L
-                        stopIfMonitoringDisabled()
-                    }
-                    return@execute
-                }
                 if (automatic && isAutoFlipCancelledByFaceUp()) {
+                    desktopSuppressFuture?.cancel(true)
                     mainHandler.post {
                         setMoveInFlight(false)
                         RearFlipRuntime.transferringUntilMs = 0L
@@ -601,9 +627,20 @@ class RearFlipService : Service(), SensorEventListener {
                     }
                     return@execute
                 }
-                val result = bringPackageToRearDisplay(pkg, rearId, wasInForegroundOnMain, automatic)
+                val result = bringPackageToRearDisplay(
+                    pkg = pkg,
+                    rearId = rearId,
+                    wasInForegroundOnMain = wasInForegroundOnMain,
+                    automatic = automatic,
+                    desktopSuppressFuture = desktopSuppressFuture,
+                )
                 mainHandler.post {
                     setMoveInFlight(false)
+                    if (result.suppressed) {
+                        RearFlipRuntime.transferringUntilMs = 0L
+                        stopIfMonitoringDisabled()
+                        return@post
+                    }
                     if (result.cancelled) {
                         RearFlipRuntime.transferringUntilMs = 0L
                         RearFlipRuntime.cooldownUntilMs = 0L
@@ -652,6 +689,7 @@ class RearFlipService : Service(), SensorEventListener {
                 }
             }
         }.onFailure {
+            desktopSuppressFuture?.cancel(true)
             setMoveInFlight(false)
             RearFlipRuntime.transferringUntilMs = 0L
             stopIfMonitoringDisabled()
@@ -725,6 +763,7 @@ class RearFlipService : Service(), SensorEventListener {
         val error: String? = null,
         val rootUnavailable: Boolean = false,
         val cancelled: Boolean = false,
+        val suppressed: Boolean = false,
     )
 
     private data class TaskEntry(val taskId: Int, val displayId: Int, val visible: Boolean)
@@ -735,7 +774,7 @@ class RearFlipService : Service(), SensorEventListener {
     )
 
     private fun inspectStacks(pkg: String): StackSnapshot {
-        val stackOut = runRootShell("am stack list")
+        val stackOut = runRootShell("cmd activity stack list")
         if (!stackOut.ok) return StackSnapshot(null, null)
 
         var currentDisplayId = 0
@@ -783,8 +822,21 @@ class RearFlipService : Service(), SensorEventListener {
         rearId: Int,
         wasInForegroundOnMain: Boolean,
         automatic: Boolean,
+        desktopSuppressFuture: Future<Boolean>? = null,
     ): ShellResult {
         var snapshot = inspectStacks(pkg)
+        if (automatic && isAutoFlipCancelledByFaceUp()) {
+            desktopSuppressFuture?.cancel(true)
+            return ShellResult(false, cancelled = true)
+        }
+        val focusTxCode = if (snapshot.ownTask?.displayId == rearId) {
+            resolveSetFocusedRootTaskCode()
+        } else {
+            null
+        }
+        if (awaitDesktopInactivitySuppress(desktopSuppressFuture)) {
+            return ShellResult(false, suppressed = true)
+        }
         if (automatic && isAutoFlipCancelledByFaceUp()) {
             return ShellResult(false, cancelled = true)
         }
@@ -797,10 +849,10 @@ class RearFlipService : Service(), SensorEventListener {
             val mainComponent = shellQuote("$pkg/com.axonkey.mobile.MainActivity")
             // Cold-start MainActivity first so WindowManager creates a RootTask we can move.
             val startRes = runRootShell(
-                "am start --activity-no-animation -n $mainComponent"
+                "cmd activity start --activity-no-animation -n $mainComponent"
             )
             if (!startRes.ok) return startRes
-            SystemClock.sleep(260L)
+            SystemClock.sleep(220L)
             if (automatic && isAutoFlipCancelledByFaceUp()) {
                 return ShellResult(false, cancelled = true)
             }
@@ -815,20 +867,26 @@ class RearFlipService : Service(), SensorEventListener {
             return ShellResult(false, error = "未找到 Axonkey 任务，请先打开一次应用")
         }
 
+        // Pre-stage OLED black surface, rear metrics, RearVoiceDeck mount, and early WSS
+        // reconnect before Display 1 becomes visible so no main-UI or "disconnected" frame flashes.
+        RearFlipRuntime.onPreparingMoveToRear?.invoke(rearId)
+
         // Pause any foreground main-screen media app (e.g. short-video players that ignore
-        // AudioFocus while resumed) by briefly sending display 0 to Home, and remember its
-        // component so flipping back face-up restores the user right where they left off.
+        // AudioFocus while resumed) by sending display 0 to Home asynchronously AFTER waking
+        // and focusing the rear display so main-screen Launcher never stalls rear wake-up.
         val componentToSuspend = if (!wasInForegroundOnMain) originalTopMain else null
         suspendedMainComponent = componentToSuspend
-        val pauseMainPrefix = if (componentToSuspend != null) {
-            "am start --display 0 -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1; "
+        val asyncPauseMainSuffix = if (componentToSuspend != null) {
+            "; __ak_rc=\$?; (cmd activity start --display 0 -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 </dev/null &); (exit \$__ak_rc)"
         } else {
             ""
         }
 
-        val wakePrefix = "${pauseMainPrefix}input -d $rearId keyevent 224 && sleep 0.06 && "
+        val rearWakeCmd = "cmd input -d $rearId keyevent 224"
+        val wakeGap = if (isRearDisplayOn()) "" else " && sleep 0.03"
+        val wakePrefix = "$rearWakeCmd$wakeGap && "
         if (task != null && task.displayId == rearId && task.visible) {
-            val res = runRootShell("${pauseMainPrefix}input -d $rearId keyevent 224")
+            val res = runRootShell("$rearWakeCmd$asyncPauseMainSuffix")
             if (!res.ok) {
                 suspendedMainComponent = null
                 return res
@@ -840,14 +898,14 @@ class RearFlipService : Service(), SensorEventListener {
             // Prefer IActivityTaskManager.setFocusedRootTask(taskId) so a task buried behind
             // SubScreenLauncher jumps straight to the top of display 1 without bouncing through
             // display 0 (which would briefly flash a small 904x572 rear window on the main screen).
-            val focusTxCode = resolveSetFocusedRootTaskCode()
-            if (focusTxCode != null) {
+            val resolvedFocusTxCode = focusTxCode ?: resolveSetFocusedRootTaskCode()
+            if (resolvedFocusTxCode != null) {
                 if (automatic && isAutoFlipCancelledByFaceUp()) {
                     suspendedMainComponent = null
                     return ShellResult(false, cancelled = true)
                 }
                 val focusRes = runRootShell(
-                    "${wakePrefix}service call activity_task $focusTxCode i32 $taskId"
+                    "${wakePrefix}service call activity_task $resolvedFocusTxCode i32 $taskId$asyncPauseMainSuffix"
                 )
                 if (isServiceCallSuccess(focusRes)) {
                     return ShellResult(true)
@@ -860,7 +918,7 @@ class RearFlipService : Service(), SensorEventListener {
                     clearCachedFocusTaskTxCode()
                 }
                 val fallbackRes = runRootShell(
-                    "cmd activity display move-stack $taskId 0 && sleep 0.08 && cmd activity display move-stack $taskId $rearId"
+                    "cmd activity display move-stack $taskId 0 && sleep 0.06 && cmd activity display move-stack $taskId $rearId$asyncPauseMainSuffix"
                 )
                 if (!fallbackRes.ok) {
                     suspendedMainComponent = null
@@ -874,7 +932,7 @@ class RearFlipService : Service(), SensorEventListener {
                 return ShellResult(false, cancelled = true)
             }
             val fallbackRes = runRootShell(
-                "${wakePrefix}cmd activity display move-stack $taskId 0 && sleep 0.08 && cmd activity display move-stack $taskId $rearId"
+                "${wakePrefix}cmd activity display move-stack $taskId 0 && sleep 0.06 && cmd activity display move-stack $taskId $rearId$asyncPauseMainSuffix"
             )
             if (!fallbackRes.ok) {
                 suspendedMainComponent = null
@@ -883,7 +941,7 @@ class RearFlipService : Service(), SensorEventListener {
             return ShellResult(true)
         }
 
-        val res = runRootShell("${wakePrefix}cmd activity display move-stack $taskId $rearId")
+        val res = runRootShell("${wakePrefix}cmd activity display move-stack $taskId $rearId$asyncPauseMainSuffix")
         if (!res.ok) {
             suspendedMainComponent = null
             return res
@@ -968,15 +1026,15 @@ class RearFlipService : Service(), SensorEventListener {
         val restoreComponent = rawRestore?.takeIf { SAFE_COMPONENT_REGEX.matches(it) }
         val rearId = findRearDisplayId().takeIf { it != INVALID_DISPLAY_ID } ?: PREFERRED_REAR_DISPLAY_ID
         val dismissRear =
-            "am start --display $rearId -n com.xiaomi.subscreencenter/com.xiaomi.subscreencenter.SubScreenLauncher >/dev/null 2>&1"
+            "cmd activity start --display $rearId -n com.xiaomi.subscreencenter/com.xiaomi.subscreencenter.SubScreenLauncher >/dev/null 2>&1"
         val cmd = if (restoreComponent != null) {
             val quotedRestore = shellQuote(restoreComponent)
             "$dismissRear; " +
-                "((am start --display 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n $quotedRestore >/dev/null 2>&1 || " +
-                "am start --display 0 -f 0x10020000 -n $quotedRestore >/dev/null 2>&1) || true)"
+                "((cmd activity start --display 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n $quotedRestore >/dev/null 2>&1 || " +
+                "cmd activity start --display 0 -f 0x10020000 -n $quotedRestore >/dev/null 2>&1) || true)"
         } else if (ensureMainHomeIfUnrestored && !isKeyguardLocked()) {
             "$dismissRear; " +
-                "(am start --display 0 -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true)"
+                "(cmd activity start --display 0 -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true)"
         } else {
             dismissRear
         }
@@ -991,54 +1049,153 @@ class RearFlipService : Service(), SensorEventListener {
                 return ShellResult(false, error = "无效的应用包名")
             }
             val mainComponent = shellQuote("$pkg/com.axonkey.mobile.MainActivity")
-            return runRootShell("am start --display 0 -n $mainComponent")
+            return runRootShell("cmd activity start --display 0 -n $mainComponent")
         }
         return runRootShell(
-            "input -d 0 keyevent 224 && sleep 0.08 && cmd activity display move-stack $taskId 0"
+            "cmd input -d 0 keyevent 224 && sleep 0.04 && cmd activity display move-stack $taskId 0"
         )
     }
 
     private fun shellQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
 
+    private fun closePersistentRootShell() {
+        synchronized(rootShellLock) {
+            runCatching { persistentShellWriter?.close() }
+            runCatching { persistentShellReader?.close() }
+            runCatching { persistentShellProc?.destroyForcibly() }
+            persistentShellWriter = null
+            persistentShellReader = null
+            persistentShellProc = null
+        }
+    }
+
+    private fun ensurePersistentRootShell(): Pair<BufferedWriter, BufferedReader>? {
+        synchronized(rootShellLock) {
+            val proc = persistentShellProc
+            val writer = persistentShellWriter
+            val reader = persistentShellReader
+            if (proc != null && proc.isAlive && writer != null && reader != null) {
+                return writer to reader
+            }
+            closePersistentRootShell()
+            return try {
+                val created = ProcessBuilder("su")
+                    .redirectErrorStream(true)
+                    .start()
+                val createdWriter = BufferedWriter(
+                    OutputStreamWriter(created.outputStream, StandardCharsets.UTF_8)
+                )
+                val createdReader = BufferedReader(
+                    InputStreamReader(created.inputStream, StandardCharsets.UTF_8)
+                )
+                persistentShellProc = created
+                persistentShellWriter = createdWriter
+                persistentShellReader = createdReader
+                createdWriter to createdReader
+            } catch (_: Exception) {
+                closePersistentRootShell()
+                null
+            }
+        }
+    }
+
     private fun runRootShell(cmd: String): ShellResult {
-        return try {
-            val proc = ProcessBuilder("su", "-c", cmd)
-                .redirectErrorStream(true)
-                .start()
-            var rawOutput = ""
-            val reader = Thread({
-                rawOutput = runCatching {
-                    proc.inputStream.bufferedReader().use { it.readText() }
-                }.getOrDefault("")
-            }, "axonkey-rear-shell-io").apply {
-                isDaemon = true
-                start()
-            }
+        for (attempt in 0..1) {
+            val streams = ensurePersistentRootShell()
+                ?: return ShellResult(
+                    false,
+                    error = "需要 Root 权限才能后台翻转切屏",
+                    rootUnavailable = true,
+                )
+            val (writer, reader) = streams
+            val marker = "__AK_SH_DONE_${shellCmdSeq.incrementAndGet()}__"
+            val markerPrefix = "$marker:"
             val timeoutMs = if (RearFlipRuntime.hasRootAccess) 4_000L else 8_000L
-            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                reader.join(250L)
-                return ShellResult(false, error = "切屏命令超时")
+
+            try {
+                writer.write(cmd)
+                writer.write("\n__ak_ec=\$?; echo ''; echo '${markerPrefix}'\"\$__ak_ec\"\n")
+                writer.flush()
+            } catch (_: Exception) {
+                closePersistentRootShell()
+                if (attempt == 0) continue
+                return ShellResult(
+                    false,
+                    error = "需要 Root 权限才能后台翻转切屏",
+                    rootUnavailable = true,
+                )
             }
-            reader.join(350L)
-            val output = rawOutput.trim()
-            val exitCode = proc.exitValue()
+
+            val readFuture = try {
+                shellReaderExecutor.submit(Callable<Pair<Int?, String>> {
+                    val out = StringBuilder()
+                    var exitCode: Int? = null
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.startsWith(markerPrefix)) {
+                            exitCode = line.substring(markerPrefix.length).trim().toIntOrNull() ?: 1
+                            break
+                        }
+                        if (out.isNotEmpty()) out.append('\n')
+                        out.append(line)
+                    }
+                    exitCode to out.toString().trim()
+                })
+            } catch (_: Exception) {
+                closePersistentRootShell()
+                return ShellResult(false, error = "切屏执行器不可用")
+            }
+
+            val (exitCode, output) = try {
+                readFuture.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                readFuture.cancel(true)
+                closePersistentRootShell()
+                return ShellResult(false, error = "切屏命令超时")
+            } catch (_: Exception) {
+                readFuture.cancel(true)
+                closePersistentRootShell()
+                if (attempt == 0) continue
+                return ShellResult(
+                    false,
+                    error = "需要 Root 权限才能后台翻转切屏",
+                    rootUnavailable = true,
+                )
+            }
+
+            if (exitCode == null) {
+                val procExit = synchronized(rootShellLock) {
+                    val p = persistentShellProc
+                    runCatching {
+                        if (p != null && p.waitFor(150L, TimeUnit.MILLISECONDS)) p.exitValue() else -1
+                    }.getOrDefault(-1)
+                }
+                closePersistentRootShell()
+                val looksDenied = procExit == 126 ||
+                    procExit == 127 ||
+                    output.contains("su:", ignoreCase = true) ||
+                    output.contains("permission denied", ignoreCase = true) ||
+                    output.contains("access denied", ignoreCase = true)
+                if (attempt == 0 && !looksDenied && RearFlipRuntime.hasRootAccess) {
+                    continue
+                }
+                val hint = if (output.isEmpty()) "请确认已给 Axonkey 授予 Root 权限" else output.take(120)
+                return ShellResult(false, output = output, error = hint, rootUnavailable = true)
+            }
+
             if (exitCode == 0) {
                 RearFlipRuntime.updateRootAccess(true)
-                ShellResult(true, output = output)
-            } else {
-                val rootDenied = exitCode == 126 ||
-                    exitCode == 127 ||
-                    output.contains("su:", ignoreCase = true) ||
-                    (output.contains("permission denied", ignoreCase = true) && output.contains("su", ignoreCase = true)) ||
-                    (output.contains("access denied", ignoreCase = true) && output.contains("su", ignoreCase = true))
-                val hint = if (output.isEmpty()) "请确认已给 Axonkey 授予 Root 权限" else output.take(120)
-                ShellResult(false, output = output, error = hint, rootUnavailable = rootDenied)
+                return ShellResult(true, output = output)
             }
-        } catch (_: Exception) {
-            ShellResult(false, error = "需要 Root 权限才能后台翻转切屏", rootUnavailable = true)
+            val rootDenied = exitCode == 126 ||
+                exitCode == 127 ||
+                output.contains("su:", ignoreCase = true) ||
+                (output.contains("permission denied", ignoreCase = true) && output.contains("su", ignoreCase = true)) ||
+                (output.contains("access denied", ignoreCase = true) && output.contains("su", ignoreCase = true))
+            val hint = if (output.isEmpty()) "请确认已给 Axonkey 授予 Root 权限" else output.take(120)
+            return ShellResult(false, output = output, error = hint, rootUnavailable = rootDenied)
         }
+        return ShellResult(false, error = "需要 Root 权限才能后台翻转切屏", rootUnavailable = true)
     }
 
     private fun ensureNotificationChannel() {
@@ -1057,20 +1214,34 @@ class RearFlipService : Service(), SensorEventListener {
         nm.createNotificationChannel(channel)
     }
 
-    private fun loadSavedHostIds(): Set<String> {
+    private data class SavedHostsSnapshot(
+        val hostIds: Set<String>,
+        val hostAddrs: List<String>,
+    )
+
+    private fun loadSavedHostsSnapshot(): SavedHostsSnapshot {
         val raw = getSharedPreferences("axonkey_mobile_creds", Context.MODE_PRIVATE)
             .getString("hosts", "[]")
-            ?: return emptySet()
+            ?: return SavedHostsSnapshot(emptySet(), emptyList())
         return try {
             val arr = JSONArray(raw)
             val ids = HashSet<String>(arr.length())
+            val addrs = LinkedHashSet<String>()
             for (i in 0 until arr.length()) {
-                val id = arr.optJSONObject(i)?.optString("hostId", "")?.trim().orEmpty()
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("hostId", "").trim()
                 if (id.isNotEmpty()) ids.add(id)
+                val rawAddrs = item.optJSONArray("addrs")
+                if (rawAddrs != null) {
+                    for (j in 0 until rawAddrs.length()) {
+                        val addr = rawAddrs.optString(j, "").trim()
+                        if (addr.isNotEmpty()) addrs.add(addr)
+                    }
+                }
             }
-            ids
+            SavedHostsSnapshot(ids, addrs.toList())
         } catch (_: Exception) {
-            emptySet()
+            SavedHostsSnapshot(emptySet(), emptyList())
         }
     }
 
@@ -1081,21 +1252,32 @@ class RearFlipService : Service(), SensorEventListener {
         return true
     }
 
-    /**
-     * Suppresses background auto-flip only when paired desktop(s) respond on LAN and every
-     * responding paired host explicitly reports being locked or idle past threshold.
-     * Fails open if discovery gets no reply or the desktop does not report activity fields yet.
-     */
-    private fun shouldSuppressAutoFlipForDesktopInactivity(): Boolean {
-        val discovery = lanDiscoveryClient ?: return false
-        val savedIds = loadSavedHostIds()
-        if (savedIds.isEmpty()) return false
-        val replies = discovery.probeBlocking(DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS) { host ->
-            host.hostId in savedIds && isDesktopActiveForAutoFlip(host)
+    private fun submitDesktopInactivityProbe(): Future<Boolean>? {
+        val discovery = lanDiscoveryClient ?: return null
+        val saved = loadSavedHostsSnapshot()
+        if (saved.hostIds.isEmpty()) return null
+        return runCatching {
+            probeExecutor.submit(Callable<Boolean> {
+                val replies = discovery.probeBlocking(
+                    timeoutMs = DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS,
+                    extraTargets = saved.hostAddrs,
+                ) { host ->
+                    host.hostId in saved.hostIds && isDesktopActiveForAutoFlip(host)
+                }
+                val pairedReplies = replies.filter { it.hostId in saved.hostIds }
+                if (pairedReplies.isEmpty()) false else pairedReplies.none { isDesktopActiveForAutoFlip(it) }
+            })
+        }.getOrNull()
+    }
+
+    private fun awaitDesktopInactivitySuppress(future: Future<Boolean>?): Boolean {
+        if (future == null) return false
+        return try {
+            future.get(DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS + 40L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            future.cancel(true)
+            false
         }
-        val pairedReplies = replies.filter { it.hostId in savedIds }
-        if (pairedReplies.isEmpty()) return false
-        return pairedReplies.none { isDesktopActiveForAutoFlip(it) }
     }
 
     private fun buildNotification(): Notification {
@@ -1155,17 +1337,17 @@ class RearFlipService : Service(), SensorEventListener {
 
         private const val FLIP_Z_THRESHOLD_MS2 = 6.5f
         private const val MAX_TILT_AXIS_MS2 = 7.4f
-        private const val FLIP_TO_REAR_HOLD_MS = 220L
-        private const val FLIP_TO_MAIN_HOLD_MS = 260L
-        private const val AUTO_FLIP_COOLDOWN_MS = 850L
+        private const val FLIP_TO_REAR_HOLD_MS = 140L
+        private const val FLIP_TO_MAIN_HOLD_MS = 190L
+        private const val AUTO_FLIP_COOLDOWN_MS = 450L
         private const val ROOT_DENIED_COOLDOWN_MS = 10_000L
         private const val TRANSFER_GRACE_MS = 1200L
-        private const val SENSOR_SAMPLING_PERIOD_US = 100_000
-        private const val SENSOR_BATCH_LATENCY_US = 200_000
+        private const val SENSOR_SAMPLING_PERIOD_US = 50_000
+        private const val SENSOR_BATCH_LATENCY_US = 80_000
         private const val SLEEP_SENSOR_GRACE_MS = 2500L
         private const val RAPID_FLIP_BACK_RECONCILE_DELAY_MS = 220L
         private const val FOCUS_TX_REPROBE_BACKOFF_MS = 60_000L
-        private const val DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS = 200
+        private const val DESKTOP_ACTIVITY_PROBE_TIMEOUT_MS = 110
         private const val DESKTOP_IDLE_SUPPRESS_SECS = 300L
 
         private val DISPLAY_ID_REGEX = Regex("displayId=(\\d+)")

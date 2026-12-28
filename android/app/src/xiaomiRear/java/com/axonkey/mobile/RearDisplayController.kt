@@ -52,9 +52,9 @@ class RearDisplayController(
                 syncCurrentDisplay(forceNotify = true)
                 mainHandler.postDelayed({ syncCurrentDisplay() }, 220L)
                 mainHandler.postDelayed({ syncCurrentDisplay() }, 520L)
-            } else if (!toRear) {
-                // Reconcile WebView display mode back to actual display if moveToMain failed
-                // after onPreparingMoveToMain preemptively hid the rear deck.
+            } else {
+                // Reconcile WebView display mode back to actual display if a preemptive
+                // onPreparingMoveToMain / onPreparingMoveToRear transition failed.
                 syncCurrentDisplay(forceNotify = true)
             }
             onMoveFeedback(ok, toRear, error)

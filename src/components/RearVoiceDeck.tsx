@@ -18,9 +18,14 @@ const DELETE_REPEAT_INTERVAL_MS = 95
 // Desktop host holds the voice modifier (e.g. Alt) for up to ~200ms while draining tail PCM
 // after `voice.end`. Deferring Delete/Send just past that window prevents Alt+Backspace/Alt+Enter.
 const POST_VOICE_RELEASE_GUARD_MS = 260
+// Brief visual grace window while auto-reconnecting after waking from background so buttons and
+// status do not flash "未连接" -> "重连中…" -> "已连接" during normal ~30-200ms LAN reconnects.
+const RECONNECT_GRACE_MS = 650
 
 const REAR_DELETE_TILE_ID = 'remote.back'
 const REAR_SEND_TILE_ID = 'remote.ok'
+
+let lastKnownRearMetrics: RearPhysicalMetrics | null = null
 
 function isPortraitMainViewport(): boolean {
   if (typeof window === 'undefined') return false
@@ -39,7 +44,13 @@ function computeRearBoxStyle(): React.CSSProperties {
       padding: '10px 12px 12px 12px',
     }
   }
-  const metrics: RearPhysicalMetrics | null = window.__axonkeyRearPhysicalMetrics ?? null
+  const liveMetrics: RearPhysicalMetrics | null = window.__axonkeyRearPhysicalMetrics ?? null
+  if (liveMetrics && liveMetrics.widthPx > 0 && liveMetrics.heightPx > 0) {
+    lastKnownRearMetrics = liveMetrics
+  }
+  const metrics = liveMetrics && liveMetrics.widthPx > 0 && liveMetrics.heightPx > 0
+    ? liveMetrics
+    : lastKnownRearMetrics
   const dpr = Math.max(1, window.devicePixelRatio || 1)
   const scale =
     metrics?.renderScale && Number.isFinite(metrics.renderScale) && metrics.renderScale > 0.5
@@ -85,6 +96,8 @@ function computeRearBoxStyle(): React.CSSProperties {
 export function RearVoiceDeck() {
   const phase = useMobileStore((s) => s.phase)
   const hostName = useMobileStore((s) => s.hostName)
+  const savedHostsCount = useMobileStore((s) => s.savedHosts.length)
+  const connectingHostAddr = useMobileStore((s) => s.connectingHostAddr)
   const discoveringLan = useMobileStore((s) => s.discoveringLan)
   const voiceLevel = useMobileStore((s) => s.voiceLevel)
   const voiceSessionState = useMobileStore((s) => s.voiceSessionState)
@@ -100,6 +113,7 @@ export function RearVoiceDeck() {
 
   const connected = phase === 'active'
   const connecting = phase === 'authenticating' || phase === 'synchronizing' || discoveringLan
+  const hasAutoReconnectTarget = savedHostsCount > 0 && connectingHostAddr !== null
   const recording = voiceSessionState !== 'idle'
   const isLocked = voiceSessionState === 'locked'
 
@@ -109,6 +123,64 @@ export function RearVoiceDeck() {
   const [sendPressed, setSendPressed] = useState(false)
   const [boxStyle, setBoxStyle] = useState<React.CSSProperties>(() => computeRearBoxStyle())
   const [suppressForPortraitMain, setSuppressForPortraitMain] = useState(isPortraitMainViewport)
+  const [inReconnectGrace, setInReconnectGrace] = useState(
+    () => !connected && hasAutoReconnectTarget && !errorToast,
+  )
+  const reconnectGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const armReconnectGrace = () => {
+    if (reconnectGraceTimerRef.current) {
+      clearTimeout(reconnectGraceTimerRef.current)
+      reconnectGraceTimerRef.current = null
+    }
+    const state = useMobileStore.getState()
+    const canAutoReconnect =
+      state.phase !== 'active' &&
+      state.savedHosts.length > 0 &&
+      state.connectingHostAddr !== null &&
+      !state.errorToast
+    if (!canAutoReconnect) {
+      setInReconnectGrace(false)
+      return
+    }
+    setInReconnectGrace(true)
+    reconnectGraceTimerRef.current = setTimeout(() => {
+      reconnectGraceTimerRef.current = null
+      setInReconnectGrace(false)
+    }, RECONNECT_GRACE_MS)
+  }
+
+  useEffect(() => {
+    if (connected || !hasAutoReconnectTarget || errorToast) {
+      if (reconnectGraceTimerRef.current) {
+        clearTimeout(reconnectGraceTimerRef.current)
+        reconnectGraceTimerRef.current = null
+      }
+      setInReconnectGrace(false)
+    }
+  }, [connected, hasAutoReconnectTarget, errorToast])
+
+  useEffect(() => {
+    armReconnectGrace()
+    const onVisibility = () => {
+      if (!document.hidden) {
+        armReconnectGrace()
+      }
+    }
+    const onRearMetrics = () => {
+      armReconnectGrace()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('axonkey-rear-metrics', onRearMetrics)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('axonkey-rear-metrics', onRearMetrics)
+      if (reconnectGraceTimerRef.current) {
+        clearTimeout(reconnectGraceTimerRef.current)
+        reconnectGraceTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const syncBox = () => {
@@ -345,16 +417,19 @@ export function RearVoiceDeck() {
   const idleVoiceText =
     voiceTriggerMode === 'hold' ? '按住说话' : '点击说话'
 
+  const visuallyReady = connected || inReconnectGrace
+  const showDisconnected = !connected && !connecting && !inReconnectGrace
+
   const statusText = errorToast
     ? errorToast
-    : connected
+    : visuallyReady
       ? hostName || '已连接'
       : connecting
         ? '重连中…'
         : '未连接 · 点重连'
 
   if (suppressForPortraitMain) {
-    return <div className="h-full w-full bg-[#141518]" />
+    return <div className="h-full w-full bg-black" />
   }
 
   return (
@@ -382,10 +457,10 @@ export function RearVoiceDeck() {
             <span
               aria-hidden="true"
               className={clsx(
-                'w-1.5 h-1.5 rounded-full shrink-0',
+                'w-1.5 h-1.5 rounded-full shrink-0 transition-colors duration-150',
                 errorToast
                   ? 'bg-rose-500'
-                  : connected
+                  : visuallyReady
                     ? 'bg-[#30d158]'
                     : connecting
                       ? 'bg-amber-400 animate-pulse'
@@ -394,7 +469,7 @@ export function RearVoiceDeck() {
             />
             <span
               className={clsx(
-                'text-[10px] font-medium truncate leading-none',
+                'text-[10px] font-medium truncate leading-none transition-colors duration-150',
                 errorToast ? 'text-rose-400' : 'text-[#a1a1a6]',
               )}
             >
@@ -425,7 +500,7 @@ export function RearVoiceDeck() {
             data-testid="rear-voice-btn"
             aria-pressed={recording}
             aria-label={
-              !connected
+              showDisconnected
                 ? '未连接，点击重连'
                 : canceling
                   ? '松开取消语音'
@@ -440,8 +515,8 @@ export function RearVoiceDeck() {
             onPointerUp={handleVoicePointerUp}
             onPointerCancel={handleVoicePointerCancel}
             className={clsx(
-              'relative flex-1 min-w-0 rounded-[18px] border flex flex-col items-center justify-center gap-1 px-2 touch-none transition-transform active:scale-[0.98]',
-              !connected
+              'relative flex-1 min-w-0 rounded-[18px] border flex flex-col items-center justify-center gap-1 px-2 touch-none transition-[transform,background-color,border-color,color] duration-150 active:scale-[0.98]',
+              showDisconnected
                 ? 'bg-[#141416] border-white/[0.12] text-[#8e8e93]'
                 : canceling
                   ? 'bg-rose-600 border-rose-400 text-white'
@@ -475,7 +550,7 @@ export function RearVoiceDeck() {
               <>
                 <Mic className="w-5 h-5 shrink-0" aria-hidden="true" />
                 <span className="text-[12px] font-semibold tracking-tight leading-none">
-                  {!connected ? '未连接' : canceling ? '松开取消' : idleVoiceText}
+                  {showDisconnected ? '未连接' : canceling ? '松开取消' : idleVoiceText}
                 </span>
               </>
             )}
@@ -493,8 +568,8 @@ export function RearVoiceDeck() {
             onPointerCancel={stopDeleteRepeat}
             onLostPointerCapture={stopDeleteRepeat}
             className={clsx(
-              'rounded-[16px] border flex items-center justify-center gap-1 touch-none transition-transform',
-              !connected
+              'rounded-[16px] border flex items-center justify-center gap-1 touch-none transition-[transform,background-color,border-color,color] duration-150',
+              showDisconnected
                 ? 'bg-[#141416] border-white/[0.1] text-[#636366]'
                 : deletePressed
                   ? 'bg-[#3a3a40] border-white/30 text-white scale-[0.96]'
@@ -514,8 +589,8 @@ export function RearVoiceDeck() {
             onPointerCancel={() => setSendPressed(false)}
             onLostPointerCapture={() => setSendPressed(false)}
             className={clsx(
-              'rounded-[16px] border flex items-center justify-center gap-1 touch-none transition-transform',
-              !connected
+              'rounded-[16px] border flex items-center justify-center gap-1 touch-none transition-[transform,background-color,border-color,color] duration-150',
+              showDisconnected
                 ? 'bg-[#141416] border-white/[0.1] text-[#636366]'
                 : sendPressed
                   ? 'bg-[#28b84c] border-[#30d158] text-[#051a0a] scale-[0.96]'

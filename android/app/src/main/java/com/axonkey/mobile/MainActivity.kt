@@ -116,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private var heldVolDown: Boolean = false
     private var preferredMainOrientationMode: String = "portrait"
     private var preferredMainKeepScreenOn: Boolean = false
+    private var lastAppliedSystemBarDark: Boolean = false
     @Volatile
     private var latestInsetsJs: String = ""
 
@@ -226,6 +227,10 @@ class MainActivity : ComponentActivity() {
                     if (::rootContainer.isInitialized && rootContainer.paddingBottom != 0) {
                         rootContainer.setPadding(0, 0, 0, 0)
                     }
+                }
+
+                override fun setWindowSurfaceBackground(isRearOled: Boolean) {
+                    applyWindowSurfaceBackground(isRearOled)
                 }
             }
         )
@@ -504,9 +509,27 @@ class MainActivity : ComponentActivity() {
         return (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun applyWindowSurfaceBackground(isRearOled: Boolean) {
+        val bg = if (isRearOled) {
+            Color.BLACK
+        } else if (lastAppliedSystemBarDark) {
+            Color.parseColor("#141518")
+        } else {
+            Color.parseColor("#f2f2f6")
+        }
+        window.decorView.setBackgroundColor(bg)
+        if (::rootContainer.isInitialized) {
+            rootContainer.setBackgroundColor(bg)
+        }
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(bg)
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun applyWindowSystemBarTheme(isDark: Boolean) {
-        val seamlessBg = if (isDark) Color.parseColor("#141518") else Color.parseColor("#f2f2f6")
+        lastAppliedSystemBarDark = isDark
+        val isRear = ::rearDisplayHost.isInitialized && rearDisplayHost.isOnRearDisplay()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = Color.TRANSPARENT
@@ -519,13 +542,7 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = !isDark
             isAppearanceLightNavigationBars = !isDark
         }
-        window.decorView.setBackgroundColor(seamlessBg)
-        if (::rootContainer.isInitialized) {
-            rootContainer.setBackgroundColor(seamlessBg)
-        }
-        if (::webView.isInitialized) {
-            webView.setBackgroundColor(seamlessBg)
-        }
+        applyWindowSurfaceBackground(isRear)
     }
 
     private fun resolveRequestedOrientation(mode: String): Int {
@@ -1207,7 +1224,19 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun discoverLanHosts(timeoutMs: Int) {
-            lanDiscoveryClient.discover(timeoutMs)
+            val savedAddrs = LinkedHashSet<String>()
+            try {
+                val arr = JSONArray(loadHostCredentials())
+                for (i in 0 until arr.length()) {
+                    val rawAddrs = arr.optJSONObject(i)?.optJSONArray("addrs") ?: continue
+                    for (j in 0 until rawAddrs.length()) {
+                        val addr = rawAddrs.optString(j, "").trim()
+                        if (addr.isNotEmpty()) savedAddrs.add(addr)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            lanDiscoveryClient.discover(timeoutMs, savedAddrs)
         }
 
         @JavascriptInterface
