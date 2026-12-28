@@ -66,6 +66,9 @@ object RearFlipRuntime {
     var isMoveInFlight: Boolean = false
 
     @Volatile
+    var isMovingToRear: Boolean = false
+
+    @Volatile
     var onDisplayTransitionDone: ((ok: Boolean, toRear: Boolean, error: String?) -> Unit)? = null
 
     @Volatile
@@ -540,9 +543,10 @@ class RearFlipService : Service(), SensorEventListener {
         }
     }
 
-    private fun setMoveInFlight(active: Boolean) {
+    private fun setMoveInFlight(active: Boolean, movingToRear: Boolean = false) {
         moveInFlight = active
         RearFlipRuntime.isMoveInFlight = active
+        RearFlipRuntime.isMovingToRear = active && movingToRear
     }
 
     private fun stopIfMonitoringDisabled() {
@@ -569,7 +573,7 @@ class RearFlipService : Service(), SensorEventListener {
 
         mainHandler.removeCallbacks(rapidFlipBackReconcileRunnable)
         sawFaceUpDuringMove = false
-        setMoveInFlight(true)
+        setMoveInFlight(true, movingToRear = true)
         val now = SystemClock.elapsedRealtime()
         RearFlipRuntime.markTransferring(TRANSFER_GRACE_MS)
         RearFlipRuntime.cooldownUntilMs = now + AUTO_FLIP_COOLDOWN_MS

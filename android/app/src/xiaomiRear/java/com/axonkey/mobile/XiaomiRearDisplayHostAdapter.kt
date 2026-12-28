@@ -21,6 +21,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import kotlin.math.abs
 
 /**
  * Xiaomi HyperOS rear-display host implementation for the `xiaomiRear` edition.
@@ -37,10 +38,24 @@ internal class XiaomiRearDisplayHostAdapter(
     private var webView: WebView? = null
     private var webViewCreatedDensity: Float = 1f
     private var wasOnRearDisplay: Boolean = false
+    private var recreateScheduledForDensityMismatch: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val revealWebViewAfterTransitionRunnable = Runnable {
-        if (!activity.isDestroyed) {
+        if (!activity.isDestroyed && !recreateScheduledForDensityMismatch) {
+            webView?.alpha = 1f
+        }
+    }
+    private val recreateForDensityMismatchRunnable = Runnable {
+        if (
+            !activity.isDestroyed &&
+            !activity.isFinishing &&
+            !rearDisplayController.isOnRearDisplay() &&
+            !RearFlipRuntime.isMovingToRear
+        ) {
+            activity.recreate()
+        } else {
+            recreateScheduledForDensityMismatch = false
             webView?.alpha = 1f
         }
     }
@@ -205,20 +220,26 @@ internal class XiaomiRearDisplayHostAdapter(
 
     override fun onDisplayChanged() {
         rearDisplayController.syncCurrentDisplay()
+        maybeRecreateForMainDisplayDensityMismatch()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         rearDisplayController.syncCurrentDisplay()
+        maybeRecreateForMainDisplayDensityMismatch()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if (hasFocus) {
             rearDisplayController.syncCurrentDisplay()
+            maybeRecreateForMainDisplayDensityMismatch()
         }
     }
 
     override fun onResume() {
         rearDisplayController.onResume()
+        if (maybeRecreateForMainDisplayDensityMismatch()) {
+            return
+        }
         syncRearAudioFocus(rearDisplayController.isOnRearDisplay())
     }
 
@@ -235,6 +256,7 @@ internal class XiaomiRearDisplayHostAdapter(
         syncRearAudioFocus(false)
         mainHandler.removeCallbacks(reassertRearAudioFocusRunnable)
         mainHandler.removeCallbacks(revealWebViewAfterTransitionRunnable)
+        mainHandler.removeCallbacks(recreateForDensityMismatchRunnable)
         if (RearFlipRuntime.onPreparingMoveToMain === preparingMoveToMainCb) {
             RearFlipRuntime.onPreparingMoveToMain = null
         }
@@ -317,9 +339,35 @@ internal class XiaomiRearDisplayHostAdapter(
         mainHandler.postDelayed(revealWebViewAfterTransitionRunnable, revealDelayMs)
     }
 
+    private fun maybeRecreateForMainDisplayDensityMismatch(): Boolean {
+        if (recreateScheduledForDensityMismatch || activity.isDestroyed || activity.isFinishing) {
+            return recreateScheduledForDensityMismatch
+        }
+        if (rearDisplayController.isOnRearDisplay() || RearFlipRuntime.isMovingToRear) {
+            return false
+        }
+        val currentDensity = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+        if (abs(currentDensity - webViewCreatedDensity) <= WEBVIEW_DENSITY_EPSILON) {
+            return false
+        }
+        // Chromium WebView retains its creation-display raster density across display reparenting
+        // when density is listed in android:configChanges. If MainActivity was created on the
+        // lower-DPI rear display (e.g. 450dpi) and later returns to the main display (520dpi),
+        // Chromium paints at 450/520 (~86.5%) in the top-left corner until recreated on display 0.
+        recreateScheduledForDensityMismatch = true
+        mainHandler.removeCallbacks(revealWebViewAfterTransitionRunnable)
+        webView?.alpha = 0f
+        mainHandler.removeCallbacks(recreateForDensityMismatchRunnable)
+        mainHandler.post(recreateForDensityMismatchRunnable)
+        return true
+    }
+
     private fun applyDisplayModeWindowConfig(isRear: Boolean) {
         val leavingRearToMain = wasOnRearDisplay && !isRear
         wasOnRearDisplay = isRear
+        if (!isRear && maybeRecreateForMainDisplayDensityMismatch()) {
+            return
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             activity.setShowWhenLocked(false)
@@ -540,5 +588,6 @@ internal class XiaomiRearDisplayHostAdapter(
 
     companion object {
         private const val MIUI_FLAG_DISABLE_SUBSCREEN_DOUBLE_TAP = 0x100
+        private const val WEBVIEW_DENSITY_EPSILON = 0.01f
     }
 }
