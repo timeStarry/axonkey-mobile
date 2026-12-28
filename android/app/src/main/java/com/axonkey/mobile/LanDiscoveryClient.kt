@@ -39,10 +39,10 @@ class LanDiscoveryClient(
 ) {
     companion object {
         const val DISCOVERY_PORT = 49671
-        private const val MIN_TIMEOUT_MS = 100
+        private const val MIN_TIMEOUT_MS = 60
         private const val MAX_TIMEOUT_MS = 5_000
-        private const val SOCKET_POLL_TIMEOUT_MS = 80
-        private const val SECOND_PULSE_DELAY_MS = 120L
+        private const val SOCKET_POLL_TIMEOUT_MS = 45
+        private const val MAX_SECOND_PULSE_DELAY_MS = 120L
     }
 
     private val appContext = context.applicationContext
@@ -80,10 +80,11 @@ class LanDiscoveryClient(
 
     fun probeBlocking(
         timeoutMs: Int,
+        extraTargets: Collection<String> = emptyList(),
         stopWhen: ((DiscoveredLanHostInfo) -> Boolean)? = null
     ): List<DiscoveredLanHostInfo> {
         val clampedTimeout = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
-        return runDiscoveryBlocking(clampedTimeout, stopWhen)
+        return runDiscoveryBlocking(clampedTimeout, extraTargets, stopWhen)
     }
 
     fun shutdown() {
@@ -120,6 +121,7 @@ class LanDiscoveryClient(
 
     private fun runDiscoveryBlocking(
         timeoutMs: Int,
+        extraTargets: Collection<String> = emptyList(),
         stopWhen: ((DiscoveredLanHostInfo) -> Boolean)? = null
     ): List<DiscoveredLanHostInfo> {
         val discovered = LinkedHashMap<String, DiscoveredHostEntry>()
@@ -141,7 +143,7 @@ class LanDiscoveryClient(
 
         var socket: DatagramSocket? = null
         try {
-            val targets = resolveBroadcastTargets(wifiManager)
+            val targets = resolveBroadcastTargets(wifiManager, extraTargets)
             socket = DatagramSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
@@ -151,6 +153,7 @@ class LanDiscoveryClient(
 
             val startMs = SystemClock.elapsedRealtime()
             val deadlineMs = startMs + timeoutMs
+            val secondPulseDelayMs = (timeoutMs / 2).coerceIn(45, MAX_SECOND_PULSE_DELAY_MS.toInt()).toLong()
             var sentSecondPulse = false
 
             sendProbeToAll(socket, probeBytes, targets)
@@ -161,7 +164,7 @@ class LanDiscoveryClient(
                 val remainingMs = deadlineMs - nowMs
                 if (remainingMs <= 0L) break
 
-                if (!sentSecondPulse && timeoutMs >= 160 && nowMs - startMs >= SECOND_PULSE_DELAY_MS) {
+                if (!sentSecondPulse && timeoutMs >= 90 && nowMs - startMs >= secondPulseDelayMs) {
                     sentSecondPulse = true
                     sendProbeToAll(socket, probeBytes, targets)
                 }
@@ -276,8 +279,16 @@ class LanDiscoveryClient(
         return entry
     }
 
-    private fun resolveBroadcastTargets(wifiManager: WifiManager?): Set<InetAddress> {
+    private fun resolveBroadcastTargets(
+        wifiManager: WifiManager?,
+        extraTargets: Collection<String> = emptyList(),
+    ): Set<InetAddress> {
         val targets = LinkedHashSet<InetAddress>()
+        // Direct unicast to known paired IPv4 literals first so routed/VLAN Wi-Fi networks
+        // that block L2 broadcast still answer within milliseconds (zero DNS lookup).
+        for (raw in extraTargets) {
+            parseNumericIpv4(raw)?.let { targets.add(it) }
+        }
         try {
             targets.add(InetAddress.getByName("255.255.255.255"))
         } catch (_: Exception) {
@@ -312,5 +323,21 @@ class LanDiscoveryClient(
         }
 
         return targets
+    }
+
+    private fun parseNumericIpv4(raw: String): InetAddress? {
+        val host = raw.trim().substringBefore(':').trim()
+        if (host.isEmpty()) return null
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val num = parts[i].toIntOrNull() ?: return null
+            if (num !in 0..255) return null
+            bytes[i] = num.toByte()
+        }
+        val b0 = bytes[0].toInt() and 0xFF
+        if (b0 == 0 || b0 == 127) return null
+        return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
     }
 }
