@@ -376,6 +376,69 @@ describe('MobileSessionClient', () => {
     expect(onVoiceAborted).toHaveBeenCalledWith('generation_changed')
   })
 
+  it('clears active voice state on voice.stopped without sending voice.end or voice.cancel back', () => {
+    const onVoiceAborted = vi.fn()
+    const transport = new FakeTransport(false)
+    const client = new MobileSessionClient({ onVoiceAborted }, 'TestPhone', () => 1000)
+    client.connectToHost(
+      {
+        hostId: 'h1',
+        hostName: 'PC',
+        addrs: ['127.0.0.1:9999'],
+        caCertDerB64: 'CA',
+        peerId: 'p1',
+        peerToken: 'tok',
+        lastConnectedAt: 0,
+      },
+      () => transport,
+    )
+    transport.receive({
+      type: 'server.ready',
+      sessionId: 's1',
+      inputEpoch: 2,
+      inputGeneration: 5,
+      leaseId: 1,
+      leaseTtlMs: 750,
+      tickIntervalMs: 250,
+      hostId: 'h1',
+      hostName: 'PC',
+      capabilities: {
+        relativePointer: true,
+        binaryAudioV1: true,
+        textCommit: true,
+        audioPcm16: true,
+        platform: 'windows',
+      },
+      deckSnapshot: DEFAULT_MOBILE_DECK,
+      deckRevision: 1,
+      context: { appId: null, appName: null, profileName: 'Default' },
+      contextRevision: 1,
+    })
+
+    expect(client.startVoiceStream()).toBe(true)
+    expect(client.isVoiceActive()).toBe(true)
+    const sentBefore = transport.sent.length
+
+    // Non-matching streamId must be ignored
+    transport.receive({
+      type: 'voice.stopped',
+      streamId: 99,
+      reason: 'desktop_capture_stopped',
+    })
+    expect(client.isVoiceActive()).toBe(true)
+    expect(onVoiceAborted).not.toHaveBeenCalled()
+
+    // Matching streamId stops local state without echoing voice.end / voice.cancel
+    transport.receive({
+      type: 'voice.stopped',
+      streamId: 1,
+      reason: 'desktop_capture_stopped',
+    })
+    expect(client.isVoiceActive()).toBe(false)
+    expect(onVoiceAborted).toHaveBeenCalledWith('desktop_capture_stopped')
+    expect(transport.sent).toHaveLength(sentBefore)
+  })
+
   it('coalesces rapid back-to-back deck.update patches so sequential span/style edits never self-conflict', () => {
     const onDeckUpdate = vi.fn()
     const transport = new FakeTransport(false)

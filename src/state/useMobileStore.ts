@@ -530,10 +530,13 @@ export const useMobileStore = create<MobileStoreState>((set, get) => {
             discoverNativeLanHosts(600)
           }
         },
-        onVoiceAborted: () => {
+        onVoiceAborted: (reason) => {
           setVoiceRecordingActive(false)
           if (get().voiceSessionState !== 'idle' || get().voiceLevel !== 0) {
             set({ voiceLevel: 0, voiceSessionState: 'idle' })
+            if (reason === 'desktop_capture_stopped') {
+              triggerHaptic('voiceStop')
+            }
           }
         },
         onError: (message) => {

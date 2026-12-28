@@ -869,6 +869,27 @@ export class MobileSessionClient {
         this.transport = null
         break
       }
+      case 'voice.stopped': {
+        if (
+          this.activeVoiceStreamId !== null &&
+          (msg.streamId === 0 || this.activeVoiceStreamId === msg.streamId)
+        ) {
+          const streamId = this.activeVoiceStreamId
+          const usedNative = this.activeVoiceUsesNative
+          const usedLegacy = this.activeVoiceUsesLegacy
+          const reason = msg.reason || 'desktop_capture_stopped'
+          this.activeVoiceStreamId = null
+          this.activeVoiceUsesNative = false
+          this.activeVoiceUsesLegacy = false
+          if (usedNative) {
+            cancelNativeVoiceStream(streamId, reason)
+          } else if (usedLegacy) {
+            stopNativeAudioCapture()
+          }
+          this.listener.onVoiceAborted?.(reason)
+        }
+        break
+      }
       case 'error': {
         const compat = normalizeServerErrorCompatibilityNotice(
           msg.code,
