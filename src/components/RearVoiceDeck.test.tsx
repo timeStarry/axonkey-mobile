@@ -175,4 +175,35 @@ describe('RearVoiceDeck', () => {
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: origH })
     }
   })
+
+  it('holds steady ready appearance during brief background auto-reconnect instead of flashing disconnected', async () => {
+    vi.useFakeTimers()
+    try {
+      setupConnectedRearMock()
+
+      // Simulate going to background (disconnects WSS while keeping active host target)
+      act(() => {
+        window.__axonkeyNativeOnLifecycle?.('paused')
+      })
+      expect(useMobileStore.getState().phase).toBe('disconnected')
+
+      // Pre-stage rear mode on flip: early reconnect starts and UI stays steady without "未连接" flash
+      act(() => {
+        window.__axonkeyNativeOnDisplayModeChanged?.(true, 1)
+      })
+      const voiceBtn = screen.getByTestId('rear-voice-btn')
+      expect(voiceBtn.textContent).not.toContain('未连接')
+      expect(screen.queryByText('未连接 · 点重连')).toBeNull()
+      expect(screen.getByText('Dev Rig')).toBeTruthy()
+
+      // If reconnect still hasn't completed after the 650ms grace window, show calm reconnecting status
+      act(() => {
+        vi.advanceTimersByTime(700)
+      })
+      expect(screen.getByText('重连中…')).toBeTruthy()
+      expect(screen.getByTestId('rear-voice-btn').textContent).not.toContain('未连接')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -139,6 +140,7 @@ internal class XiaomiRearDisplayHostAdapter(
     private val preparingMoveToMainCb: () -> Unit = {
         activity.runOnUiThread {
             if (!activity.isDestroyed && webView != null) {
+                callbacks.setWindowSurfaceBackground(false)
                 maskWebViewForMainTransition(180L)
                 dispatchRearDisplayMetricsToWeb(false)
                 callbacks.emitJs(
@@ -148,8 +150,23 @@ internal class XiaomiRearDisplayHostAdapter(
         }
     }
 
+    private val preparingMoveToRearCb: (Int) -> Unit = { rearDisplayId ->
+        activity.runOnUiThread {
+            if (!activity.isDestroyed && webView != null) {
+                mainHandler.removeCallbacks(revealWebViewAfterTransitionRunnable)
+                callbacks.setWindowSurfaceBackground(true)
+                callbacks.clearRootBottomPadding()
+                dispatchRearDisplayMetricsToWeb(true, displayIdOverride = rearDisplayId)
+                callbacks.emitJs(
+                    "window.__axonkeyNativeOnDisplayModeChanged && window.__axonkeyNativeOnDisplayModeChanged(true, $rearDisplayId);"
+                )
+            }
+        }
+    }
+
     init {
         RearFlipRuntime.onPreparingMoveToMain = preparingMoveToMainCb
+        RearFlipRuntime.onPreparingMoveToRear = preparingMoveToRearCb
     }
 
     override fun createWebView(context: Context): WebView {
@@ -259,6 +276,9 @@ internal class XiaomiRearDisplayHostAdapter(
         mainHandler.removeCallbacks(recreateForDensityMismatchRunnable)
         if (RearFlipRuntime.onPreparingMoveToMain === preparingMoveToMainCb) {
             RearFlipRuntime.onPreparingMoveToMain = null
+        }
+        if (RearFlipRuntime.onPreparingMoveToRear === preparingMoveToRearCb) {
+            RearFlipRuntime.onPreparingMoveToRear = null
         }
         rearDisplayController.destroy()
         webView = null
@@ -380,12 +400,14 @@ internal class XiaomiRearDisplayHostAdapter(
         }
         if (isRear) {
             mainHandler.removeCallbacks(revealWebViewAfterTransitionRunnable)
+            callbacks.setWindowSurfaceBackground(true)
             callbacks.clearRootBottomPadding()
             webView?.alpha = 1f
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity.window.attributes = activity.window.attributes.apply { preferredRefreshRate = 60f }
         } else {
+            callbacks.setWindowSurfaceBackground(false)
             if (leavingRearToMain) {
                 maskWebViewForMainTransition(110L)
             }
@@ -411,7 +433,7 @@ internal class XiaomiRearDisplayHostAdapter(
         }
     }
 
-    private fun dispatchRearDisplayMetricsToWeb(isRear: Boolean) {
+    private fun dispatchRearDisplayMetricsToWeb(isRear: Boolean, displayIdOverride: Int? = null) {
         if (!isRear) {
             callbacks.emitJs(
                 "(function(){var r=document.documentElement.style;" +
@@ -425,20 +447,29 @@ internal class XiaomiRearDisplayHostAdapter(
             return
         }
 
-        val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val currentDisplay = if (displayIdOverride != null && displayIdOverride > 0) {
+            val dm = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            runCatching { dm?.getDisplay(displayIdOverride) }.getOrNull()
+        } else {
+            null
+        } ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { activity.display }.getOrNull()
         } else {
             @Suppress("DEPRECATION")
             runCatching { activity.windowManager.defaultDisplay }.getOrNull()
         }
         val mode = currentDisplay?.mode
+        val modeW = mode?.physicalWidth ?: 0
+        val modeH = mode?.physicalHeight ?: 0
         val viewW = webView?.width?.takeIf { it > 0 } ?: 0
         val viewH = webView?.height?.takeIf { it > 0 } ?: 0
-        val widthPx = viewW.takeIf { it > 0 }
-            ?: (mode?.physicalWidth ?: 0).takeIf { it > 0 }
+        // Prefer the target display mode's physical dimensions over viewW/viewH so pre-layout
+        // dispatches during Main->Rear migration never send stale main-display dimensions.
+        val widthPx = modeW.takeIf { it > 0 }
+            ?: viewW.takeIf { it > 0 }
             ?: activity.resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val heightPx = viewH.takeIf { it > 0 }
-            ?: (mode?.physicalHeight ?: 0).takeIf { it > 0 }
+        val heightPx = modeH.takeIf { it > 0 }
+            ?: viewH.takeIf { it > 0 }
             ?: activity.resources.displayMetrics.heightPixels.coerceAtLeast(1)
         val currentDensity = activity.resources.displayMetrics.density.coerceAtLeast(1f)
         // Chromium WebView retains its creation-display raster density when reparented across

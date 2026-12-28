@@ -70,10 +70,11 @@ class LanDiscoveryClient(
         )
     }
 
-    fun discover(timeoutMs: Int) {
+    fun discover(timeoutMs: Int, extraTargets: Collection<String> = emptyList()) {
         val clampedTimeout = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        val targetsCopy = extraTargets.toList()
         executor.execute {
-            val hosts = probeBlocking(clampedTimeout)
+            val hosts = probeBlocking(clampedTimeout, extraTargets = targetsCopy)
             onHostsDiscovered(serializeDiscoveredHosts(hosts))
         }
     }

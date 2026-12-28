@@ -83,6 +83,9 @@ object RearFlipRuntime {
     var onPreparingMoveToMain: (() -> Unit)? = null
 
     @Volatile
+    var onPreparingMoveToRear: ((rearDisplayId: Int) -> Unit)? = null
+
+    @Volatile
     var onRootAccessChanged: ((hasRoot: Boolean) -> Unit)? = null
 
     @Volatile
@@ -863,6 +866,10 @@ class RearFlipService : Service(), SensorEventListener {
         if (taskId < 0) {
             return ShellResult(false, error = "未找到 Axonkey 任务，请先打开一次应用")
         }
+
+        // Pre-stage OLED black surface, rear metrics, RearVoiceDeck mount, and early WSS
+        // reconnect before Display 1 becomes visible so no main-UI or "disconnected" frame flashes.
+        RearFlipRuntime.onPreparingMoveToRear?.invoke(rearId)
 
         // Pause any foreground main-screen media app (e.g. short-video players that ignore
         // AudioFocus while resumed) by sending display 0 to Home asynchronously AFTER waking

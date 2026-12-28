@@ -65,4 +65,5 @@ interface RearDisplayHostCallbacks {
     fun updateLatestInsetsJs(script: String)
     fun requestApplyInsets()
     fun clearRootBottomPadding()
+    fun setWindowSurfaceBackground(isRearOled: Boolean)
 }
